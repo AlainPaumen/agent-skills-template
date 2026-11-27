@@ -1,0 +1,6 @@
+[Unit]
+Description=Sync ~/skills library and run daily skills check
+
+[Service]
+Type=oneshot
+ExecStart=%h/skills/scripts/sync.sh

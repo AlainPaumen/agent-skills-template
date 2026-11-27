@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Blocks commits that would put secrets into the skills library.
+exec "$(git rev-parse --show-toplevel)/bin/skills" check-secrets --staged

@@ -1,0 +1,34 @@
+{
+  "_comment": "Stack detection rules used by `skills init` and `skills status`. A stack is detected when ANY of its rules match in the project folder. Only stacks that have a folder under stacks/ are activated; the rest are reported as 'detected, no stack folder yet'.",
+  "stacks": {
+    "python": {
+      "files": ["pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "Pipfile", "uv.lock"]
+    },
+    "ts": {
+      "files": ["tsconfig.json"],
+      "npm": ["typescript"]
+    },
+    "react": {
+      "npm": ["react"]
+    },
+    "shadcn": {
+      "files": ["components.json"]
+    },
+    "tanstack": {
+      "npm_prefix": ["@tanstack/"]
+    },
+    "uv": {
+      "files": ["uv.lock"]
+    },
+    "pnpm": {
+      "files": ["pnpm-lock.yaml", "pnpm-workspace.yaml"]
+    },
+    "docker": {
+      "files": ["Dockerfile", "compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"]
+    }
+  },
+  "intent": {
+    "_comment": "Packages that ship their own skills via TanStack Intent. If found, `init`/`status` check that `intent install` has been run (an intent-skills block in AGENTS.md).",
+    "npm_prefix": ["@tanstack/"]
+  }
+}

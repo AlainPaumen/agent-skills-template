@@ -1,0 +1,890 @@
+#!/usr/bin/env python3
+"""skills - manage the central agent-skills library (~/skills).
+
+Commands:
+  init [PATH]            Detect stacks in a NEW project and write its opencode.json
+  status [-q]            Health check: library git state, clean global folders,
+                         naming, vendored copies, project drift, promotion candidates
+  new LAYER NAME         Scaffold a skill: LAYER = wow | project | <stack>
+  vendor update [NAMES]  Fetch vendored skills listed in vendor.lock.json
+  archive [--apply]      Archive old skills to ~/skills-archive and empty global folders
+  setup-global           Link the global opencode config to config/opencode.json
+                         (merges the machine's existing settings in first)
+  plugins update         Bump exact-pinned npm plugins in config/opencode.json
+  check-secrets          Refuse anything that looks like a key or token
+
+Python 3.9+, standard library only.
+"""
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HOME = Path.home()
+LIB = Path(__file__).resolve().parent.parent          # the library checkout
+LIB_REF = "~/skills"                                    # how configs refer to it
+SCHEMA = "https://opencode.ai/config.json"
+PROJECT_SKILLS = "./.agents/skills"
+GLOBAL_SKILL_DIRS = [HOME / ".config/opencode/skills", HOME / ".agents/skills", HOME / ".claude/skills"]
+GLOBAL_CONFIG_DIR = HOME / ".config/opencode"
+GLOBAL_CONFIG = GLOBAL_CONFIG_DIR / "opencode.json"
+LIB_CONFIG = LIB / "config/opencode.json"
+PROJECT_SKILL_DIRS = [".agents/skills", ".opencode/skills", ".claude/skills"]
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", ".turbo"}
+PREFIX_OVERRIDES = {"python": "py-"}
+
+
+# ----------------------------------------------------------------- helpers
+def die(msg, code=1):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def run(cmd, cwd=None, check=True):
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)}: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def load_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_json(path, data):
+    Path(path).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def expand(ref):
+    return Path(os.path.expanduser(ref))
+
+
+def foreign(p):
+    """An entry in a global skill folder that isn't a link into the library."""
+    return p.name != ".gitkeep" and not (p.is_symlink() and LIB in p.resolve().parents)
+
+
+def projects_dirs():
+    raw = os.environ.get("SKILLS_PROJECTS_DIR", str(HOME / "repos"))
+    return [Path(os.path.expanduser(p)) for p in raw.split(":") if p]
+
+
+def stack_prefix(stack):
+    return PREFIX_OVERRIDES.get(stack, f"{stack}-")
+
+
+def stacks_available():
+    d = LIB / "stacks"
+    return sorted(p.name for p in d.iterdir() if p.is_dir()) if d.is_dir() else []
+
+
+def frontmatter(skill_md):
+    """Very small YAML-frontmatter reader: top-level keys + metadata.* keys."""
+    text = Path(skill_md).read_text(encoding="utf-8", errors="replace")
+    m = re.match(r"^---\s*\n(.*?)\n---\s*(\n|$)", text, re.S)
+    out = {}
+    if not m:
+        return out
+    section = None
+    for line in m.group(1).splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indented = line[:1] in (" ", "\t")
+        key, sep, val = line.strip().partition(":")
+        if not sep:
+            continue
+        val = val.strip().strip('"').strip("'")
+        if not indented:
+            section = key if val == "" else None
+            out[key] = val
+        elif section:
+            out[f"{section}.{key}"] = val
+    return out
+
+
+def tree_hash(root):
+    """Content hash of a folder: relative paths + bytes, sorted."""
+    root = Path(root)
+    h = hashlib.sha256()
+    if not root.exists():
+        return ""
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and ".git" not in p.parts:
+            h.update(str(p.relative_to(root)).encode())
+            h.update(b"\0")
+            h.update(p.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()[:16]
+
+
+def find_repos():
+    repos = []
+    for base in projects_dirs():
+        if not base.is_dir():
+            continue
+        for child in sorted(base.iterdir()):
+            if child.is_dir() and (child / ".git").exists():
+                repos.append(child)
+            elif child.is_dir() and child.name not in SKIP_DIRS:   # one level of grouping folders
+                repos += [g for g in sorted(child.iterdir()) if g.is_dir() and (g / ".git").exists()]
+    return repos
+
+
+def walk_configs(repo, max_depth=3):
+    """opencode.json files inside a repo (root + nested packages)."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(repo):
+        depth = len(Path(dirpath).relative_to(repo).parts)
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not (d.startswith(".") and d != ".opencode")]
+        if depth >= max_depth:
+            dirnames[:] = []
+        for name in ("opencode.json", "opencode.jsonc"):
+            if name in filenames:
+                found.append(Path(dirpath) / name)
+    return found
+
+
+def config_skills(cfg_path):
+    try:
+        return parse_jsonc(cfg_path.read_text(encoding="utf-8")).get("skills", [])
+    except Exception:
+        return None
+
+
+def is_new_approach(cfg_path):
+    sk = config_skills(cfg_path)
+    return bool(sk) and any(str(s).startswith(LIB_REF + "/") for s in sk)
+
+
+# ----------------------------------------------------------------- detection
+def detect(project):
+    rules = load_json(LIB / "detect.json")
+    project = Path(project)
+    deps = set()
+    pkg = project / "package.json"
+    if pkg.exists():
+        try:
+            data = load_json(pkg)
+            for k in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+                deps |= set((data.get(k) or {}).keys())
+        except Exception:
+            pass
+    found = []
+    for stack, r in rules["stacks"].items():
+        hit = any((project / f).exists() for f in r.get("files", []))
+        hit = hit or any(d in deps for d in r.get("npm", []))
+        hit = hit or any(d.startswith(p) for d in deps for p in r.get("npm_prefix", []))
+        if hit:
+            found.append(stack)
+    intent = any(d.startswith(p) for d in deps for p in rules.get("intent", {}).get("npm_prefix", []))
+    return found, intent
+
+
+def intent_installed(project):
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        f = Path(project) / name
+        if f.exists() and "intent-skills" in f.read_text(encoding="utf-8", errors="replace"):
+            return True
+    return False
+
+
+# ----------------------------------------------------------------- init
+def cmd_init(args):
+    project = Path(args.path).resolve()
+    if not project.is_dir():
+        die(f"{project} is not a folder")
+    if (project / "opencode.jsonc").exists():
+        die("opencode.jsonc exists; init only manages opencode.json. Convert it or edit the skills list by hand.")
+    detected, intent = detect(project)
+    available = set(stacks_available())
+    active = [s for s in detected if s in available]
+    no_folder = [s for s in detected if s not in available]
+
+    cfg_path = project / "opencode.json"
+    cfg = load_json(cfg_path) if cfg_path.exists() else {"$schema": SCHEMA}
+    existing = cfg.get("skills", [])
+    if existing and not is_new_approach(cfg_path) and not args.force:
+        die("opencode.json already has a skills list that doesn't use ~/skills. "
+            "This looks like an old project; re-run with --force if you really want to convert it.")
+    managed = lambda s: s.startswith(f"{LIB_REF}/stacks/") or s == PROJECT_SKILLS
+    extra = [s for s in existing if not managed(s)]
+    skills = [f"{LIB_REF}/stacks/{s}" for s in active] + extra + [PROJECT_SKILLS]
+    cfg["skills"] = skills
+
+    print(f"Project:   {project}")
+    print(f"Detected:  {', '.join(detected) or '(nothing)'}")
+    if no_folder:
+        print(f"No folder: {', '.join(no_folder)}  (create stacks/<name>/ in the library to activate)")
+    print("Skills list:")
+    for s in skills:
+        print(f"  - {s}")
+    if args.dry_run:
+        print("\n(dry run: nothing written)")
+        return
+    save_json(cfg_path, cfg)
+    (project / ".agents/skills").mkdir(parents=True, exist_ok=True)
+    keep = project / ".agents/skills/.gitkeep"
+    if not any((project / ".agents/skills").iterdir()):
+        keep.touch()
+    agents = project / "AGENTS.md"
+    if not agents.exists():
+        shutil.copy(LIB / "templates/project/AGENTS.md", agents)
+        print("Created AGENTS.md from template: fill in the 'Project facts' section.")
+    print(f"\nWrote {cfg_path.name}. Review and commit it.")
+    if intent and not intent_installed(project):
+        print("This project uses @tanstack packages that ship skills. Run:\n"
+              "  npx @tanstack/intent@latest install")
+    print("Start opencode from this folder so ./.agents/skills resolves correctly.")
+
+
+# ----------------------------------------------------------------- new
+SKILL_TEMPLATE = (LIB / "templates/SKILL.md")
+
+
+def cmd_new(args):
+    layer, name = args.layer, args.name.lower()
+    if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", name):
+        die("name must be lowercase kebab-case, e.g. 'forms' or 'data-fetching'")
+    if layer == "wow":
+        full = name if name.startswith("wow-") else f"wow-{name}"
+        target = LIB / "wow" / full
+    elif layer == "project":
+        full = name
+        target = Path.cwd() / ".agents/skills" / full
+    else:
+        if layer not in stacks_available():
+            die(f"no stack folder stacks/{layer}/ (available: {', '.join(stacks_available())})")
+        pre = stack_prefix(layer)
+        full = name if name.startswith(pre) else pre + name
+        target = LIB / "stacks" / layer / full
+    if target.exists():
+        die(f"{target} already exists")
+    target.mkdir(parents=True)
+    text = SKILL_TEMPLATE.read_text(encoding="utf-8").replace("{{name}}", full)
+    if layer in ("wow", "project"):
+        text = re.sub(r"(?m)^  covers:.*\n", "", text)
+    (target / "SKILL.md").write_text(text, encoding="utf-8")
+    print(f"Created {target}/SKILL.md")
+
+
+# ----------------------------------------------------------------- status
+class Report:
+    def __init__(self):
+        self.sections = {}
+        self.problems = 0
+
+    def add(self, section, msg, problem=True):
+        self.sections.setdefault(section, []).append(("!" if problem else "-", msg))
+        self.problems += problem
+
+    def print(self, quiet):
+        for section, items in self.sections.items():
+            items = [i for i in items if i[0] == "!" or not quiet]
+            if not items:
+                continue
+            print(f"\n## {section}")
+            for mark, msg in items:
+                print(f" {mark} {msg}")
+        if not quiet or self.problems:
+            print(f"\n{self.problems} problem(s)." if self.problems else "\nAll good.")
+
+
+def age_days(ts):
+    return (dt.datetime.now().timestamp() - ts) / 86400
+
+
+def check_library_git(rep):
+    sec = "Library (~/skills)"
+    if expand(LIB_REF).resolve() != LIB:
+        rep.add(sec, f"library is at {LIB}, but configs point to {LIB_REF}")
+    if not (LIB / ".git").exists():
+        rep.add(sec, "not a git checkout")
+        return
+    dirty = run(["git", "status", "--porcelain"], cwd=LIB, check=False)
+    if dirty:
+        paths = [LIB / l.split(None, 1)[1].strip('"').split(" -> ")[-1] for l in dirty.splitlines()]
+        mtimes = [p.stat().st_mtime for p in paths if p.exists()]
+        when = f", oldest edit {age_days(min(mtimes)):.1f} days ago" if mtimes else ""
+        rep.add(sec, f"{len(dirty.splitlines())} uncommitted change(s){when}")
+    if run(["git", "rev-parse", "--abbrev-ref", "@{u}"], cwd=LIB, check=False) == "":
+        rep.add(sec, "no upstream branch configured (git push -u origin main)", problem=False)
+        return
+    ahead = run(["git", "log", "@{u}..HEAD", "--format=%ct"], cwd=LIB, check=False).split()
+    if ahead:
+        rep.add(sec, f"{len(ahead)} unpushed commit(s), oldest {age_days(int(ahead[-1])):.1f} days old")
+    behind = run(["git", "rev-list", "--count", "HEAD..@{u}"], cwd=LIB, check=False)
+    if behind and behind != "0":
+        rep.add(sec, f"{behind} commit(s) behind origin (sync can't fast-forward?)")
+
+
+def check_globals(rep):
+    sec = "Global setup"
+    for d in GLOBAL_SKILL_DIRS:
+        if d.exists() and [p for p in d.iterdir() if foreign(p)]:
+            rep.add(sec, f"{d} is not empty: old skills still load everywhere (run `skills archive`)")
+    if not (GLOBAL_CONFIG.is_symlink() and GLOBAL_CONFIG.resolve() == LIB_CONFIG.resolve()):
+        rep.add(sec, f"{GLOBAL_CONFIG} isn't linked to the library: run `skills setup-global`")
+    if (GLOBAL_CONFIG_DIR / "opencode.jsonc").exists():
+        rep.add(sec, f"{GLOBAL_CONFIG_DIR}/opencode.jsonc exists next to the linked config; merge it and remove it")
+    try:
+        cfg = load_json(LIB_CONFIG)
+    except Exception as ex:
+        rep.add(sec, f"config/opencode.json can't be read: {ex}")
+        return
+    if f"{LIB_REF}/wow" not in cfg.get("skills", []):
+        rep.add(sec, f"config/opencode.json doesn't list {LIB_REF}/wow")
+    for h in scan_config(cfg):
+        rep.add(sec, f"config/opencode.json: {h}")
+    if "plugin" in cfg:
+        rep.add(sec, 'config/opencode.json uses the V1 key "plugin": move its entries to "plugins"')
+    for p in cfg.get("plugins", []):
+        name = plugin_name(p)
+        local = p.startswith((".", "/", "~", "file:"))
+        if not local and (name == p or not SEMVER.match(p[len(name) + 1:])):
+            rep.add(sec, f"plugin {p} is not pinned to an exact version")
+    hook = run(["git", "config", "core.hooksPath"], cwd=LIB, check=False)
+    if hook != "scripts/hooks":
+        rep.add(sec, "secret-scan pre-commit hook not active: git -C ~/skills config core.hooksPath scripts/hooks")
+
+
+def check_library_content(rep):
+    sec = "Library content"
+    lock = load_json(LIB / "vendor.lock.json")["skills"]
+    lock_dests = {e["dest"]: e for e in lock}
+    sources = [LIB / "wow"] + [LIB / "stacks" / s for s in stacks_available()]
+    for src in sources:
+        if not src.is_dir():
+            continue
+        layer = "wow" if src.name == "wow" else src.name
+        for stray in src.glob("*.md"):
+            rep.add(sec, f"{stray.relative_to(LIB)}: loose .md at a source root becomes a skill; move it to docs/")
+        for skill_md in sorted(src.rglob("SKILL.md")):
+            rel = skill_md.parent.relative_to(LIB)
+            fm = frontmatter(skill_md)
+            vendored = "vendor" in rel.parts
+            if vendored:
+                continue
+            pre = "wow-" if layer == "wow" else stack_prefix(layer)
+            if not skill_md.parent.name.startswith(pre):
+                rep.add(sec, f"{rel}: own skill without prefix '{pre}'")
+            if not fm.get("description"):
+                rep.add(sec, f"{rel}: no description, so it is never offered to the model")
+            elif "What this skill does" in skill_md.read_text(encoding="utf-8"):
+                rep.add(sec, f"{rel}: description is still the template text")
+            if layer != "wow" and not fm.get("metadata.covers"):
+                rep.add(sec, f"{rel}: no metadata.covers (which version does it describe?)", problem=False)
+        vdir = src / "vendor"
+        if vdir.is_dir():
+            for d in sorted(p for p in vdir.iterdir() if p.is_dir()):
+                if str(d.relative_to(LIB)) not in lock_dests:
+                    rep.add(sec, f"{d.relative_to(LIB)}: in a vendor/ folder but not in vendor.lock.json")
+    for e in lock:
+        dest = LIB / e["dest"]
+        if not e.get("commit"):
+            rep.add(sec, f"vendor {e['name']}: not fetched yet (skills vendor update {e['name']})", problem=False)
+        elif not dest.exists():
+            rep.add(sec, f"vendor {e['name']}: {e['dest']} missing")
+        elif e.get("hash") and tree_hash(dest) != e["hash"]:
+            rep.add(sec, f"vendor {e['name']}: files edited locally; move your changes to a house-rules skill")
+
+
+def check_projects(rep):
+    sec = "Projects (new approach)"
+    available = set(stacks_available())
+    seen_names = {}
+    count = 0
+    for repo in find_repos():
+        for cfg in walk_configs(repo):
+            if not is_new_approach(cfg):
+                continue
+            count += 1
+            pdir = cfg.parent
+            label = str(pdir.relative_to(repo.parent))
+            skills = config_skills(cfg) or []
+            active = {s.split("/")[-1] for s in skills if s.startswith(f"{LIB_REF}/stacks/")}
+            detected, intent = detect(pdir)
+            should = {s for s in detected if s in available}
+            for s in sorted(should - active):
+                rep.add(sec, f"{label}: {s} detected but not active (skills init {pdir})")
+            for s in sorted(active - set(detected)):
+                rep.add(sec, f"{label}: {s} active but no longer detected")
+            for s in skills:
+                if s.startswith("~/") and not expand(s).exists():
+                    rep.add(sec, f"{label}: {s} does not exist in the library")
+            if skills and skills[-1] != PROJECT_SKILLS:
+                rep.add(sec, f"{label}: {PROJECT_SKILLS} should be last so project skills win")
+            if intent and not intent_installed(pdir):
+                rep.add(sec, f"{label}: uses @tanstack but `intent install` hasn't been run")
+            pskills = pdir / ".agents/skills"
+            if pskills.is_dir():
+                for p in pskills.iterdir():
+                    if (p / "SKILL.md").exists():
+                        seen_names.setdefault(p.name, []).append(label)
+    rep.add(sec, f"{count} project config(s) checked", problem=False)
+    for name, where in sorted(seen_names.items()):
+        if len(where) > 1:
+            rep.add("Promotion candidates", f"'{name}' exists in {', '.join(where)}: promote to a stack skill?",
+                    problem=False)
+
+
+def cmd_status(args):
+    rep = Report()
+    check_library_git(rep)
+    check_globals(rep)
+    check_library_content(rep)
+    check_projects(rep)
+    rep.print(args.quiet)
+    sys.exit(1 if rep.problems else 0)
+
+
+# ----------------------------------------------------------------- vendor
+URL_RE = re.compile(r"https?://[^\s)>\]\"'`]+")
+
+
+def read_texts(root):
+    out = {}
+    root = Path(root)
+    if root.exists():
+        for p in root.rglob("*"):
+            if p.is_file():
+                try:
+                    out[str(p.relative_to(root))] = p.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    out[str(p.relative_to(root))] = None
+    return out
+
+
+def review_warnings(old_dir, new_dir):
+    old, new = read_texts(old_dir), read_texts(new_dir)
+    warns, changed = [], []
+    added = sorted(set(new) - set(old))
+    removed = sorted(set(old) - set(new))
+    modified = sorted(f for f in set(new) & set(old) if new[f] != old[f])
+    old_urls = set(URL_RE.findall("\n".join(t for t in old.values() if t)))
+    new_urls = {}
+    for f in added + modified:
+        text = new[f]
+        if f.startswith("scripts/") or "/scripts/" in f or (Path(new_dir) / f).stat().st_mode & 0o111:
+            warns.append(f"script/executable added or changed: `{f}`")
+        if text is None:
+            continue
+        old_lines = set((old.get(f) or "").splitlines())
+        for line in text.splitlines():
+            if line in old_lines:
+                continue
+            if re.search(r"(^|\s)!`[^`]+`", line):
+                warns.append(f"shell directive in `{f}`: `{line.strip()[:200]}`")
+            if re.match(r"^\s*allowed-tools\s*:", line):
+                warns.append(f"tool permissions changed in `{f}`: `{line.strip()[:200]}`")
+        for url in set(URL_RE.findall(text)) - old_urls:
+            new_urls.setdefault(re.sub(r"^https?://([^/]+).*", r"\1", url), set()).add(url)
+    for domain, urls in sorted(new_urls.items()):
+        sample = sorted(urls)[0]
+        more = f" (+{len(urls) - 1} more)" if len(urls) > 1 else ""
+        warns.append(f"new URL(s) on `{domain}`: {sample}{more}")
+    changed = [f"+ {f}" for f in added] + [f"- {f}" for f in removed] + [f"~ {f}" for f in modified]
+    return warns, changed
+
+
+def fetch(entry, workdir):
+    token = os.environ.get("VENDOR_TOKEN")
+    host = f"x-access-token:{token}@github.com" if token else "github.com"
+    url = f"https://{host}/{entry['repo']}.git"
+    dest = Path(workdir) / "src"
+    run(["git", "clone", "--quiet", "--depth", "1", "--filter=blob:none", "--sparse",
+         "--branch", entry["track"], url, str(dest)])
+    run(["git", "sparse-checkout", "set", entry["path"]], cwd=dest)
+    commit = run(["git", "rev-parse", "HEAD"], cwd=dest)
+    src = dest / entry["path"]
+    if not (src / "SKILL.md").exists():
+        raise RuntimeError(f"{entry['path']}/SKILL.md not found at {entry['track']}")
+    return src, commit
+
+
+def cmd_vendor(args):
+    lock_path = LIB / "vendor.lock.json"
+    lock = load_json(lock_path)
+    entries = [e for e in lock["skills"] if not args.names or e["name"] in args.names]
+    unknown = set(args.names) - {e["name"] for e in entries}
+    if unknown:
+        die(f"not in vendor.lock.json: {', '.join(sorted(unknown))}")
+    report, n_changed, n_failed = [], 0, 0
+    for e in entries:
+        dest = LIB / e["dest"]
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                src, commit = fetch(e, tmp)
+                new_hash = tree_hash(src)
+                cur_hash = tree_hash(dest)
+                if dest.exists() and e.get("hash") and cur_hash != e["hash"] and not args.force:
+                    report.append(f"### {e['name']}: SKIPPED\nLocal edits in `{e['dest']}`; "
+                                  "move them to a house-rules skill, then re-run with --force.\n")
+                    print(f"{e['name']}: SKIPPED, files in {e['dest']} were edited locally "
+                          "(move changes to a house-rules skill, or --force)", file=sys.stderr)
+                    n_failed += 1
+                    continue
+                if commit == e.get("commit") and new_hash == cur_hash:
+                    print(f"{e['name']}: up to date ({e['track']} @ {commit[:7]})")
+                    continue
+                warns, changed = review_warnings(dest, src)
+                old = e.get("commit") or ""
+                head = f"### {e['name']}: {old[:7] or 'new'} → {commit[:7]} (`{e['track']}`)"
+                lines = [head, f"Source: https://github.com/{e['repo']}/tree/{commit}/{e['path']}"]
+                if old and old != commit:
+                    lines.append(f"Compare: https://github.com/{e['repo']}/compare/{old}...{commit}")
+                lines.append("")
+                lines.append("**⚠ Review:**" if warns else "No warnings.")
+                lines += [f"- {w}" for w in warns]
+                lines += ["", "<details><summary>Files</summary>", "", *[f"    {c}" for c in changed],
+                          "", "</details>", ""]
+                report.append("\n".join(lines))
+                n_changed += 1
+                print(f"{e['name']}: {'would update' if args.check else 'updated'} "
+                      f"{old[:7] or 'new'} → {commit[:7]}{f' ({len(warns)} warning(s))' if warns else ''}")
+                if not args.check:
+                    if dest.exists():
+                        shutil.rmtree(dest)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(src, dest, ignore=shutil.ignore_patterns(".git"))
+                    e["commit"], e["hash"] = commit, tree_hash(dest)
+        except Exception as ex:  # keep going with the other skills
+            report.append(f"### {e['name']}: FAILED\n`{ex}`\n")
+            print(f"{e['name']}: FAILED: {ex}", file=sys.stderr)
+            n_failed += 1
+    if not args.check:
+        save_json(lock_path, lock)
+    body = "\n".join(report) if report else "Nothing changed."
+    if args.report:
+        Path(args.report).write_text(f"Vendored skill updates: {n_changed} changed, {n_failed} skipped/failed.\n\n{body}\n",
+                                     encoding="utf-8")
+    print(f"\n{n_changed} changed, {n_failed} skipped/failed.")
+    sys.exit(1 if n_failed and not n_changed else 0)
+
+
+# ----------------------------------------------------------------- archive
+def cmd_archive(args):
+    archive = Path(os.path.expanduser(args.archive_dir))
+    host = socket.gethostname().split(".")[0]
+    stamp = dt.date.today().isoformat()
+    base = archive / host / stamp
+    plan = []
+    for d in GLOBAL_SKILL_DIRS:
+        if d.exists():
+            if [p for p in d.iterdir() if foreign(p)]:
+                plan.append(("global", d, base / "global" / str(d.relative_to(HOME)).replace("/", "-").replace(".", ""), True))
+    for repo in find_repos():
+        if any(is_new_approach(c) for c in walk_configs(repo)):
+            continue   # new-approach projects are not archived
+        for rel in PROJECT_SKILL_DIRS:
+            d = repo / rel
+            if d.is_dir() and any(d.iterdir()):
+                plan.append(("project", d, base / "projects" / repo.name / rel.replace("/", "-").replace(".", ""), False))
+    if not plan:
+        print("Nothing to archive.")
+        return
+    print(f"Archive target: {base}\n")
+    for kind, src, dst, empty in plan:
+        n = sum(1 for p in src.rglob("SKILL.md"))
+        action = "copy, then EMPTY the folder" if empty else "copy only (project untouched)"
+        print(f"  [{kind:7}] {src}  ({n} skill(s)) → {action}")
+    if not args.apply:
+        print("\nDry run. Re-run with --apply to do it.")
+        return
+    if not (archive / ".git").exists():
+        die(f"{archive} is not a git checkout: clone your skills-archive repo there first")
+    manifest = []
+    for kind, src, dst, empty in plan:
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(src, dst, symlinks=False, ignore_dangling_symlinks=True,
+                        ignore=shutil.ignore_patterns(".git"))
+        copied = sum(1 for p in dst.rglob("*") if p.is_file())
+        manifest.append({"kind": kind, "source": str(src), "archived_to": str(dst.relative_to(archive)),
+                         "files": copied, "emptied": empty})
+        if empty:
+            for p in [p for p in src.iterdir() if foreign(p)]:
+                if p.is_symlink() or p.is_file():
+                    p.unlink()
+                else:
+                    shutil.rmtree(p)
+    save_json(base / "manifest.json", {"host": host, "date": stamp, "entries": manifest})
+    run(["git", "add", "-A"], cwd=archive)
+    try:
+        run(["git", "commit", "-q", "-m", f"archive {host} {stamp}"], cwd=archive)
+        print(f"\nArchived and committed in {archive}. Push it: git -C {archive} push")
+    except RuntimeError as ex:
+        print(f"\nArchived to {base}, but the commit failed: {ex}\n"
+              f"Commit and push by hand: git -C {archive} commit -m 'archive {host} {stamp}' && git -C {archive} push")
+
+
+# ----------------------------------------------------------------- secrets
+SECRET_PATTERNS = [
+    (re.compile(r"sk-(ant-|proj-)?[A-Za-z0-9_-]{16,}"), "API key (sk-...)"),
+    (re.compile(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"), "GitHub token"),
+    (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), "Slack token"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AWS access key"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"), "Google API key"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "private key"),
+    (re.compile(r"Bearer\s+(?!\{)[A-Za-z0-9._~+/=-]{16,}"), "bearer token"),
+]
+SECRET_KEY_NAMES = re.compile(r"(api[_-]?key|apikey|token|secret|password|passwd|authorization|credential)", re.I)
+
+
+def scan_text(text):
+    return [why for rx, why in SECRET_PATTERNS if rx.search(text)]
+
+
+def scan_config(obj, path=""):
+    """Key-name rule for JSON configs: secret-looking keys must use {env:...} or {file:...}."""
+    hits = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            here = f"{path}.{k}" if path else k
+            if isinstance(v, str) and SECRET_KEY_NAMES.search(k) and v and not v.startswith(("{env:", "{file:")):
+                hits.append(f"{here}: literal value (use {{env:VAR}} or {{file:~/.config/opencode/secrets/NAME}})")
+            hits += scan_config(v, here)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            hits += scan_config(v, f"{path}[{i}]")
+    elif isinstance(obj, str):
+        hits += [f"{path}: looks like a {why}" for why in scan_text(obj)]
+    return hits
+
+
+def scan_file(path, text):
+    if path.endswith((".json", ".jsonc")):
+        try:
+            return scan_config(parse_jsonc(text))
+        except Exception:
+            pass
+    return [f"looks like a {why}" for why in scan_text(text)]
+
+
+def cmd_check_secrets(args):
+    if args.staged:
+        names = run(["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"], cwd=LIB, check=False).splitlines()
+        files = {}
+        for n in names:
+            data = subprocess.run(["git", "show", f":{n}"], cwd=LIB, capture_output=True).stdout
+            if b"\0" not in data[:8192]:            # skip binary files (images etc.)
+                files[n] = data.decode("utf-8", errors="replace")
+    else:
+        targets = [Path(f) for f in args.files] or sorted((LIB / "config").glob("*.json*"))
+        files = {str(f): Path(f).read_bytes() for f in targets}
+        files = {n: b.decode("utf-8", errors="replace") for n, b in files.items() if b"\0" not in b[:8192]}
+    bad = {n: h for n, t in files.items() if (h := scan_file(n, t))}
+    for n, hits in bad.items():
+        for h in hits:
+            print(f"SECRET? {n}: {h}", file=sys.stderr)
+    if bad:
+        print("\nNot committed. Move secrets out of the library (see README, 'Secrets').\n"
+              "If this is a false alarm: git commit --no-verify", file=sys.stderr)
+        sys.exit(1)
+
+
+# ----------------------------------------------------------------- setup-global
+def parse_jsonc(text):
+    text = re.sub(r"(?m)^\s*//.*$", "", text)
+    text = re.sub(r",(\s*[}\]])", r"\1", text)
+    return json.loads(text)
+
+
+def plugin_name(entry):
+    """'@scope/pkg@1.2.3' -> '@scope/pkg'; local paths stay as they are."""
+    if entry.startswith((".", "/", "~", "file:", "github:", "git+")):
+        return entry
+    at = entry.rfind("@")
+    return entry[:at] if at > 0 else entry
+
+
+def merge_configs(lib, local):
+    """Library values win; lists of skills/plugins are combined; other new keys are added."""
+    merged, notes = json.loads(json.dumps(lib)), []
+    for key, val in local.items():
+        if key == "$schema":
+            continue
+        if key in ("plugins", "plugin"):   # "plugin" is the V1 key: fold it into "plugins"
+            if key == "plugin":
+                notes.append('plugin (V1 key): merged into "plugins" and dropped')
+            have = {plugin_name(p) for p in merged.get("plugins", [])}
+            for p in val:
+                if plugin_name(p) not in have:
+                    merged.setdefault("plugins", []).append(p)
+                    have.add(plugin_name(p))
+                    notes.append(f"plugins: added {p}")
+        elif key == "skills":
+            for sk in val:
+                if sk not in merged.setdefault("skills", []):
+                    merged["skills"].append(sk)
+                    notes.append(f"skills: added {sk}")
+        elif key not in merged:
+            merged[key] = val
+            notes.append(f"{key}: taken from this machine")
+        elif isinstance(val, dict) and isinstance(merged[key], dict):
+            for sub, subval in val.items():
+                if sub not in merged[key]:
+                    merged[key][sub] = subval
+                    notes.append(f"{key}.{sub}: taken from this machine")
+                elif merged[key][sub] != subval:
+                    notes.append(f"{key}.{sub}: differs on this machine, library version kept")
+        elif merged[key] != val:
+            notes.append(f"{key}: differs on this machine, library version kept")
+    return merged, notes
+
+
+def cmd_setup_global(args):
+    GLOBAL_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if GLOBAL_CONFIG.is_symlink() and GLOBAL_CONFIG.resolve() == LIB_CONFIG.resolve():
+        print(f"{GLOBAL_CONFIG} already links to the library.")
+        return
+    lib = load_json(LIB_CONFIG)
+    locals_ = [GLOBAL_CONFIG_DIR / n for n in ("opencode.json", "opencode.jsonc")
+               if (GLOBAL_CONFIG_DIR / n).exists() or (GLOBAL_CONFIG_DIR / n).is_symlink()]
+    merged, notes = lib, []
+    for f in locals_:
+        try:
+            local = parse_jsonc(f.read_text(encoding="utf-8"))
+        except Exception as ex:
+            die(f"can't parse {f} ({ex}). Merge it into {LIB_CONFIG} by hand, then delete it and re-run.")
+        merged, more = merge_configs(merged, local)
+        notes += more
+    if f"{LIB_REF}/wow" not in merged.setdefault("skills", []):
+        merged["skills"].insert(0, f"{LIB_REF}/wow")
+    hits = scan_config(merged)
+    if hits:
+        print("Not linked: the merged config would put secrets in the library:", file=sys.stderr)
+        for h in hits:
+            print(f"  {h}", file=sys.stderr)
+        die("move them to {env:...} or {file:...} in your current config and re-run")
+    for n in notes:
+        print(f"  {n}")
+    if args.dry_run:
+        print("\n(dry run) merged config would be:\n" + json.dumps(merged, indent=2))
+        return
+    if merged != lib:
+        save_json(LIB_CONFIG, merged)
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    for f in locals_:
+        backup = f.with_name(f"{f.name}.bak-{stamp}")
+        f.rename(backup)
+        print(f"Backed up {f.name} → {backup.name} (delete it once you're happy)")
+    GLOBAL_CONFIG.symlink_to(LIB_CONFIG)
+    print(f"Linked {GLOBAL_CONFIG} → {LIB_CONFIG}")
+    if merged != lib:
+        print(f"\n{LIB_CONFIG.relative_to(LIB)} changed: review, commit and push it.")
+
+
+# ----------------------------------------------------------------- plugins
+SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+
+
+def cmd_plugins(args):
+    cfg = load_json(LIB_CONFIG)
+    report, changed = [], 0
+    for i, entry in enumerate(cfg.get("plugins", [])):
+        name = plugin_name(entry)
+        if name == entry:
+            if not entry.startswith((".", "/", "~", "file:")):
+                report.append(f"### {name}: NOT PINNED\nIt stays on whatever version each machine first "
+                              "installed. Pin it as `name@x.y.z`.\n")
+            continue
+        current = entry[len(name) + 1:]
+        if not SEMVER.match(current):
+            report.append(f"### {name}: floating version `{current}`\nUpdates itself without review. "
+                          "Pin an exact version.\n")
+            continue
+        try:
+            latest = run(["npm", "view", name, "version"])
+            repo = run(["npm", "view", name, "repository.url"], check=False)
+        except Exception as ex:
+            report.append(f"### {name}: FAILED\n`{ex}`\n")
+            continue
+        if latest == current:
+            print(f"{name}: up to date ({current})")
+            continue
+        major = SEMVER.match(latest) and SEMVER.match(latest).group(1) != SEMVER.match(current).group(1)
+        lines = [f"### plugin {name}: {current} → {latest}{'  **(major version)**' if major else ''}",
+                 f"npm: https://www.npmjs.com/package/{name}?activeTab=versions"]
+        gh = re.search(r"github\.com[/:]([^/]+/[^/.]+)", repo or "")
+        if gh:
+            lines.append(f"Releases: https://github.com/{gh.group(1)}/releases")
+        lines.append("A plugin is code that runs inside opencode: read the release notes before merging.\n")
+        report.append("\n".join(lines))
+        print(f"{name}: {'would bump' if args.check else 'bumped'} {current} → {latest}")
+        if not args.check:
+            cfg["plugins"][i] = f"{name}@{latest}"
+            changed += 1
+    if changed:
+        save_json(LIB_CONFIG, cfg)
+    if args.report and report:
+        mode = "a" if Path(args.report).exists() else "w"
+        with open(args.report, mode, encoding="utf-8") as f:
+            f.write("\n## Plugins\n\n" + "\n".join(report) + "\n")
+    print(f"\n{changed} plugin(s) bumped." if not args.check else "")
+
+
+# ----------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser(prog="skills", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("init", help="detect stacks and write opencode.json in a new project")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("-n", "--dry-run", action="store_true")
+    p.add_argument("--force", action="store_true", help="convert a project whose config doesn't use ~/skills")
+    p.set_defaults(fn=cmd_init)
+
+    p = sub.add_parser("status", help="health check")
+    p.add_argument("-q", "--quiet", action="store_true", help="only print problems")
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("new", help="scaffold a skill")
+    p.add_argument("layer", help="wow | project | <stack name>")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_new)
+
+    p = sub.add_parser("vendor", help="vendored skills")
+    vsub = p.add_subparsers(dest="vcmd", required=True)
+    v = vsub.add_parser("update", help="fetch vendored skills")
+    v.add_argument("names", nargs="*")
+    v.add_argument("--check", action="store_true", help="report only, change nothing")
+    v.add_argument("--force", action="store_true", help="overwrite local edits")
+    v.add_argument("--report", help="write a markdown report (used for the PR body)")
+    v.set_defaults(fn=cmd_vendor)
+
+    p = sub.add_parser("archive", help="archive old skills and empty global folders")
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--archive-dir", default="~/skills-archive")
+    p.set_defaults(fn=cmd_archive)
+
+    p = sub.add_parser("setup-global", help="link the global opencode config to the library")
+    p.add_argument("-n", "--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_setup_global)
+
+    p = sub.add_parser("plugins", help="pinned opencode plugins")
+    psub = p.add_subparsers(dest="pcmd", required=True)
+    pu = psub.add_parser("update", help="bump exact-pinned npm plugins to their latest version")
+    pu.add_argument("--check", action="store_true", help="report only, change nothing")
+    pu.add_argument("--report", help="append a markdown report to this file")
+    pu.set_defaults(fn=cmd_plugins)
+
+    p = sub.add_parser("check-secrets", help="scan for keys and tokens (used by the pre-commit hook)")
+    p.add_argument("files", nargs="*")
+    p.add_argument("--staged", action="store_true", help="scan files staged for commit")
+    p.set_defaults(fn=cmd_check_secrets)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

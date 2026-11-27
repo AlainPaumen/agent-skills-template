@@ -1,0 +1,38 @@
+name: Update vendored skills and plugins
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"   # Mondays 05:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    # Set the repository variable SKILLS_UPDATES to "off" to pause (the template repo itself does).
+    if: vars.SKILLS_UPDATES != 'off'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch upstream skills
+        env:
+          # Only needed if a vendored source repo is private: a fine-grained,
+          # read-only token stored as the VENDOR_TOKEN repo secret.
+          VENDOR_TOKEN: ${{ secrets.VENDOR_TOKEN }}
+        run: python3 bin/skills vendor update --report "$RUNNER_TEMP/report.md" || echo "::warning::some vendored skills failed, see report"
+
+      - name: Check pinned plugins on npm
+        run: python3 bin/skills plugins update --report "$RUNNER_TEMP/report.md" || echo "::warning::plugin check failed"
+
+      - name: Open or update the PR
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: vendor-updates
+          delete-branch: true
+          title: "Update vendored skills and plugins"
+          commit-message: "vendor: update upstream skills and plugin pins"
+          body-path: ${{ runner.temp }}/report.md
+          labels: vendor

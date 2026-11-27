@@ -1,0 +1,86 @@
+{
+  "_comment": "Vendored (upstream) skills. Edit name/repo/path/track/dest by hand; `skills vendor update` fills commit and hash. track = branch or tag the next update moves to. Never edit files under a dest folder: put your own rules in a *-house-rules skill next to it. Remove entries you don't want. grill-me and grill-with-docs need grilling; grill-with-docs also needs domain-modeling.",
+  "skills": [
+    {
+      "name": "grilling",
+      "repo": "mattpocock/skills",
+      "path": "skills/productivity/grilling",
+      "track": "v1.3.2",
+      "dest": "wow/vendor/grilling",
+      "commit": "",
+      "hash": ""
+    },
+    {
+      "name": "grill-me",
+      "repo": "mattpocock/skills",
+      "path": "skills/productivity/grill-me",
+      "track": "v1.3.2",
+      "dest": "wow/vendor/grill-me",
+      "commit": "",
+      "hash": ""
+    },
+    {
+      "name": "grill-with-docs",
+      "repo": "mattpocock/skills",
+      "path": "skills/engineering/grill-with-docs",
+      "track": "v1.3.2",
+      "dest": "wow/vendor/grill-with-docs",
+      "commit": "",
+      "hash": ""
+    },
+    {
+      "name": "domain-modeling",
+      "repo": "mattpocock/skills",
+      "path": "skills/engineering/domain-modeling",
+      "track": "v1.3.2",
+      "dest": "wow/vendor/domain-modeling",
+      "commit": "",
+      "hash": ""
+    },
+    {
+      "name": "handoff",
+      "repo": "mattpocock/skills",
+      "path": "skills/productivity/handoff",
+      "track": "v1.3.2",
+      "dest": "wow/vendor/handoff",
+      "commit": "",
+      "hash": ""
+    },
+    {
+      "name": "prototype",
+      "repo": "mattpocock/skills",
+      "path": "skills/engineering/prototype",
+      "track": "v1.3.2",
+      "dest": "wow/vendor/prototype",
+      "commit": "",
+      "hash": ""
+    },
+    {
+      "name": "diagnosing-bugs",
+      "repo": "mattpocock/skills",
+      "path": "skills/engineering/diagnosing-bugs",
+      "track": "v1.3.2",
+      "dest": "wow/vendor/diagnosing-bugs",
+      "commit": "",
+      "hash": ""
+    },
+    {
+      "name": "retro",
+      "repo": "mattpocock/skills",
+      "path": "skills/engineering/retro",
+      "track": "v1.3.2",
+      "dest": "wow/vendor/retro",
+      "commit": "",
+      "hash": ""
+    },
+    {
+      "name": "shadcn",
+      "repo": "shadcn-ui/ui",
+      "path": "skills/shadcn",
+      "track": "shadcn@4.23.0",
+      "dest": "stacks/shadcn/vendor/shadcn",
+      "commit": "",
+      "hash": ""
+    }
+  ]
+}

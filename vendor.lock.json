@@ -7,8 +7,8 @@
       "path": "skills/productivity/grilling",
       "track": "v1.3.2",
       "dest": "wow/vendor/grilling",
-      "commit": "",
-      "hash": ""
+      "commit": "d1478fcb140db0b93c0c8df17bcfd311844749d0",
+      "hash": "27f71f106a706269"
     },
     {
       "name": "grill-me",
@@ -16,8 +16,8 @@
       "path": "skills/productivity/grill-me",
       "track": "v1.3.2",
       "dest": "wow/vendor/grill-me",
-      "commit": "",
-      "hash": ""
+      "commit": "d1478fcb140db0b93c0c8df17bcfd311844749d0",
+      "hash": "14c292fe16c0aed8"
     },
     {
       "name": "grill-with-docs",
@@ -25,8 +25,8 @@
       "path": "skills/engineering/grill-with-docs",
       "track": "v1.3.2",
       "dest": "wow/vendor/grill-with-docs",
-      "commit": "",
-      "hash": ""
+      "commit": "d1478fcb140db0b93c0c8df17bcfd311844749d0",
+      "hash": "2dff19547f0f7200"
     },
     {
       "name": "domain-modeling",
@@ -34,8 +34,8 @@
       "path": "skills/engineering/domain-modeling",
       "track": "v1.3.2",
       "dest": "wow/vendor/domain-modeling",
-      "commit": "",
-      "hash": ""
+      "commit": "d1478fcb140db0b93c0c8df17bcfd311844749d0",
+      "hash": "18a9314d338b8135"
     },
     {
       "name": "handoff",
@@ -43,8 +43,8 @@
       "path": "skills/productivity/handoff",
       "track": "v1.3.2",
       "dest": "wow/vendor/handoff",
-      "commit": "",
-      "hash": ""
+      "commit": "d1478fcb140db0b93c0c8df17bcfd311844749d0",
+      "hash": "77c2607c751b7c52"
     },
     {
       "name": "prototype",
@@ -52,8 +52,8 @@
       "path": "skills/engineering/prototype",
       "track": "v1.3.2",
       "dest": "wow/vendor/prototype",
-      "commit": "",
-      "hash": ""
+      "commit": "d1478fcb140db0b93c0c8df17bcfd311844749d0",
+      "hash": "c4efd5e0f1c302b6"
     },
     {
       "name": "diagnosing-bugs",
@@ -61,8 +61,8 @@
       "path": "skills/engineering/diagnosing-bugs",
       "track": "v1.3.2",
       "dest": "wow/vendor/diagnosing-bugs",
-      "commit": "",
-      "hash": ""
+      "commit": "d1478fcb140db0b93c0c8df17bcfd311844749d0",
+      "hash": "29faf0d352422aa5"
     },
     {
       "name": "retro",
@@ -70,8 +70,8 @@
       "path": "skills/engineering/retro",
       "track": "v1.3.2",
       "dest": "wow/vendor/retro",
-      "commit": "",
-      "hash": ""
+      "commit": "d1478fcb140db0b93c0c8df17bcfd311844749d0",
+      "hash": "09c4f9fe72fc5bc8"
     },
     {
       "name": "shadcn",
@@ -79,8 +79,8 @@
       "path": "skills/shadcn",
       "track": "shadcn@4.23.0",
       "dest": "stacks/shadcn/vendor/shadcn",
-      "commit": "",
-      "hash": ""
+      "commit": "96da9cc7f1aa10580a3741664e2a77c721206c00",
+      "hash": "221a317e591a76c2"
     }
   ]
 }

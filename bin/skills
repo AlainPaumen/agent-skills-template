@@ -397,6 +397,16 @@ def check_library_content(rep):
             rep.add(sec, f"vendor {e['name']}: files edited locally; move your changes to a house-rules skill")
 
 
+def registry_origin(skill_dir):
+    """Name of the registry that installed a project skill, or None for the project's own skills.
+    Recognised by metadata.origin in the frontmatter, or by a prefix in detect.json registry_skills."""
+    origin = frontmatter(skill_dir / "SKILL.md").get("metadata.origin")
+    if origin:
+        return origin
+    prefixes = load_json(LIB / "detect.json").get("registry_skills", {}).get("prefixes", [])
+    return next((f"{pre}*" for pre in prefixes if skill_dir.name.startswith(pre)), None)
+
+
 def check_projects(rep):
     sec = "Projects (new approach)"
     available = set(stacks_available())
@@ -424,11 +434,25 @@ def check_projects(rep):
                 rep.add(sec, f"{label}: {PROJECT_SKILLS} should be last so project skills win")
             if intent and not intent_installed(pdir):
                 rep.add(sec, f"{label}: uses @tanstack but `intent install` hasn't been run")
-            pskills = pdir / ".agents/skills"
-            if pskills.is_dir():
-                for p in pskills.iterdir():
-                    if (p / "SKILL.md").exists():
+            origins = {}
+            for rel in PROJECT_SKILL_DIRS:
+                folder = pdir / rel
+                if not folder.is_dir():
+                    continue
+                for p in folder.iterdir():
+                    if not (p / "SKILL.md").exists():
+                        continue
+                    origin = registry_origin(p)
+                    if origin:   # installed by a component registry: travels with the component code
+                        origins.setdefault(origin, []).append(rel)
+                    elif rel == ".agents/skills":
                         seen_names.setdefault(p.name, []).append(label)
+            for origin, rels in sorted(origins.items()):
+                rep.add(sec, f"{label}: {len(rels)} skill(s) from registry {origin}", problem=False)
+                elsewhere = sorted({r for r in rels if r != ".agents/skills"})
+                if elsewhere:
+                    rep.add(sec, f"{label}: registry {origin} installs skills in {', '.join(elsewhere)}; "
+                                 "targeting .agents/skills lets them rank above stack skills", problem=False)
     rep.add(sec, f"{count} project config(s) checked", problem=False)
     for name, where in sorted(seen_names.items()):
         if len(where) > 1:

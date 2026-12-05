@@ -30,5 +30,9 @@
   "intent": {
     "_comment": "Packages that ship their own skills via TanStack Intent. If found, `init`/`status` check that `intent install` has been run (an intent-skills block in AGENTS.md).",
     "npm_prefix": ["@tanstack/"]
+  },
+  "registry_skills": {
+    "_comment": "Skills that a component registry (e.g. a shadcn registry) installs into projects travel with the component code, so they are never promotion candidates. Recognised by metadata.origin in their frontmatter, or by one of these name prefixes (e.g. \"acme-\").",
+    "prefixes": []
   }
 }

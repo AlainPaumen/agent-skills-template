@@ -106,6 +106,12 @@ A skill starts in a project. When a second project wants it (`skills status` lis
 "promotion candidates"), make it generic, move it to `stacks/<tech>/` with the prefix,
 and delete it from the projects.
 
+Skills that a component registry installs into projects (for example a shadcn registry whose
+components bring their own skills) are the exception: they travel with the component code, so
+`status` doesn't offer them for promotion. It recognises them by `metadata.origin` in their
+frontmatter (e.g. `origin: "@acme"`), or by a name prefix listed under `registry_skills` in
+`detect.json`. Point the registry items' `target` at `.agents/skills/` so they rank like project skills.
+
 ## Global config, plugins and secrets
 `~/.config/opencode/opencode.json` is a link to `~/skills/config/opencode.json`, so the
 way-of-working skills, plugins, providers, MCP servers and permissions are the same on every
